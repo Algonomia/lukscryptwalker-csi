@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **LUKS passphrase from the environment.** The node plugin reads `LUKS_PASSPHRASE` and
+  uses it for its VFS cache and for every StorageClass without a `node-stage-secret-*`
+  reference, so the passphrase can be injected by Vault (e.g. bank-vaults) instead of
+  living in a Kubernetes secret. Chart: new `node.extraEnv` and `node.dnsPolicy`,
+  `storageClasses[].secret` and `s3StorageClasses[].secret` are now optional, and the node
+  container sets an explicit `command` so env-injecting webhooks can wrap it. The node refuses to start if the
+  variable still holds an unresolved `vault:` reference. **On an existing install, set it to the
+  current secret's passphrase and keep the secret**, or the VFS cache no longer opens and
+  volumes provisioned with the secret can no longer be staged; the value must never change
+  afterwards (see the README).
 - **The encrypted VFS cache volume can now be shrunk, not only grown.** Changing
   `node.vfsCacheSize` and rolling the node pods resizes the existing
   `vfs-cache.luks` in place in either direction: the filesystem, LUKS mapping and
@@ -25,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   mid-resize. The configured size has a 128M floor, and an unparseable
   `node.vfsCacheSize` now leaves an existing cache at its current size instead of
   resizing toward the 20G default.
+
+### Changed
+- The node takes a volume's LUKS secret reference and `passphraseKey` from its PV
+  (`nodeStageSecretRef`, `volumeAttributes`) when it has a reference, not from the current
+  StorageClass, so recreating a StorageClass can no longer change the key an existing volume
+  is opened with. A secret reference with only a name or only a namespace is now an explicit
+  error. These apply to every install, with or without `LUKS_PASSPHRASE`, as does the node
+  container's explicit `command` (same binary as the image entrypoint).
 
 ### Fixed
 - **The VFS cache no longer fails to resize after it has been mounted.**

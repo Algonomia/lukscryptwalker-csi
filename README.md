@@ -90,7 +90,7 @@ StorageClass `parameters`:
 |---|---|---|
 | `local-path` | Host directory for backing files | `/opt/local-path-provisioner` |
 | `fsType` | `ext4`, `ext3`, or `xfs` | `ext4` |
-| `csi.storage.k8s.io/node-stage-secret-name` / `-namespace` | Passphrase secret (required) | — |
+| `csi.storage.k8s.io/node-stage-secret-name` / `-namespace` | Passphrase secret (omit to use the node's `LUKS_PASSPHRASE`, see [Security](#security)) | — |
 | `passphraseKey` | Key within the secret | `passphrase` |
 | `fsGroup` | Force a group owner (see [Permissions](#permissions)) | auto-detect |
 
@@ -240,9 +240,47 @@ For production:
 
 - Set `create: false` and manage secrets with Vault, External Secrets Operator, Sealed Secrets, a cloud secret manager, etc.
 - Restrict the passphrase/credential secrets with RBAC.
+- Or keep the passphrase out of Kubernetes secrets entirely (see below).
 - Use TLS endpoints and proper IAM/bucket policies for S3.
 
 The node driver requires privileged access for LUKS. All data is encrypted at rest (LUKS for local; rclone crypt for S3, including filenames), and the S3 VFS cache is itself LUKS-encrypted.
+
+### Passphrase from the environment (Vault / bank-vaults)
+
+If the node plugin has a `LUKS_PASSPHRASE` environment variable, it is used for the node's VFS cache and for every StorageClass **without** `node-stage-secret-*` parameters. A StorageClass that references a secret keeps using it. The driver unsets the variable at startup so the tools it runs (cryptsetup, mount, ...) do not inherit it; like any environment variable, it stays readable by root on the node in `/proc/<pid>/environ`.
+
+> **The value must never change.** It is the key of the node's VFS cache and of every volume provisioned without a secret, and those PVs record no secret reference, so they always open with the current value. On a node that already has a VFS cache, a changed value makes the node plugin crashloop, so nothing mounts. Local LUKS volumes then fail to stage. But on a node without a cache yet (a new node, or after moving the cache aside as the driver's error suggests), **S3 volumes mount without error**: existing files no longer decrypt, so the volume looks empty, and new writes are encrypted with the new key. Do not rotate this secret in Vault.
+
+With the [bank-vaults](https://bank-vaults.dev) webhook, on a **new** install:
+
+```yaml
+# values.yaml
+podAnnotations:
+  vault.security.banzaicloud.io/vault-addr: "https://vault.vault:8200"
+  vault.security.banzaicloud.io/vault-role: "lukscryptwalker-csi"
+secret:
+  create: false
+node:
+  dnsPolicy: ClusterFirstWithHostNet   # hostNetwork pod: needed to resolve vault.vault
+  extraEnv:
+    - name: LUKS_PASSPHRASE
+      value: "vault:secret/data/lukscryptwalker#passphrase"
+storageClasses:
+  - name: lukscryptwalker-local
+    reclaimPolicy: Delete
+    allowVolumeExpansion: true
+    volumeBindingMode: WaitForFirstConsumer
+    # no `secret:` -> LUKS_PASSPHRASE is used
+s3StorageClasses: []   # or define them without `secret:` as well
+```
+
+Install the chart in its own namespace (e.g. `-n lukscryptwalker-csi`): bank-vaults does not mutate pods in `kube-system` by default. If the webhook skips the pod anyway, the driver refuses to start rather than use the unresolved `vault:` reference as the key.
+
+#### Switching an existing install
+
+- **Put the current passphrase in Vault**, not a new one (`kubectl -n kube-system get secret luks-secret -o jsonpath='{.data.passphrase}' | base64 -d`). The node's VFS cache key is derived from it: with a different value the node plugin crashloops on `failed to open the encrypted VFS cache`. If you must use a new value, first make sure each node's cache holds no unuploaded writes, then move `/var/lib/lukscrypt-vfs-cache/vfs-cache.luks` aside so the driver recreates it.
+- **Keep the LUKS Secret.** A PV provisioned with a secret keeps using it (`spec.csi.nodeStageSecretRef`) whatever its StorageClass says later, and kubelet needs that Secret to stage the volume. Do not set `secret.create: false` on an install that created it: Helm would delete it, and those volumes could no longer be mounted. Back it up before any uninstall or reinstall (e.g. to move the release out of `kube-system`).
+- **Add a StorageClass with a new name** (without `secret:`) for Vault-backed volumes. StorageClass parameters are immutable and the chart does not touch existing StorageClasses.
 
 ---
 

@@ -175,14 +175,16 @@ func SetupVFSCache(sizeStr string, basePassphrase string, nodeID string) (string
 			_ = detachLoopDevice(loopDevice)
 			// cryptsetup only says "No key available with this passphrase",
 			// which explains nothing to whoever is paged at 3am. The
-			// passphrase is <luks-secret>-<nodeID>, so name both inputs and
-			// the way out.
+			// passphrase is <base>-<nodeID>, so name both inputs and the
+			// way out.
 			return "", fmt.Errorf("failed to open the encrypted VFS cache at %s: %w.\n"+
-				"The passphrase is derived from the LUKS secret and this node's id (currently %q). "+
+				"The passphrase is derived from the LUKS passphrase (LUKS_PASSPHRASE if set, otherwise the LUKS secret) "+
+				"and this node's id (currently %q). "+
 				"It fails when the secret was regenerated (helm reinstall with secret.create=true), "+
+				"LUKS_PASSPHRASE was set or changed to a different value, "+
 				"the node was renamed, or the chart now points at a different secret.\n"+
 				"To recover unuploaded writes, open it manually with the ORIGINAL passphrase "+
-				"(`printf '%%s-%%s' <secret> <old-node-id> | cryptsetup luksOpen %s tmp -`) and copy them out; "+
+				"(`printf '%%s-%%s' <old-passphrase> <old-node-id> | cryptsetup luksOpen %s tmp -`) and copy them out; "+
 				"otherwise move %s aside and the driver will recreate it — losing only data not yet uploaded to S3",
 				VFSCacheBackingFile, err, nodeID, VFSCacheBackingFile, VFSCacheBackingFile)
 		}
