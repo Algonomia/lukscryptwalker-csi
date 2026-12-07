@@ -194,7 +194,7 @@ spec:
             host: 127.0.0.1
             path: /healthz
             port: {{ .Values.node.sidecars.livenessProbe.healthPort }}
-          failureThreshold: 60
+          failureThreshold: {{ .Values.node.startupProbeFailureThreshold | default 60 }}
           periodSeconds: 2
         # Liveness-killing this container tears down every FUSE mount on the
         # node; tolerate throttled-but-alive (backup windows), catch truly hung.

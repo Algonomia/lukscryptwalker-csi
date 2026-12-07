@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -71,17 +72,18 @@ func SetupVFSCache(sizeStr string, basePassphrase string, nodeID string) (string
 	// Mount directly at the rclone cache base path
 	mountPath := VFSCacheBasePath
 
-	// Parse size string to bytes (default to 20GB if parsing fails)
-	cacheSize := int64(20 * 1024 * 1024 * 1024) // 20GB default
+	// A parse failure keeps an existing cache's size (the 20G fallback is only
+	// for a fresh one), so track whether the size is known.
+	cacheSize := int64(20 * 1024 * 1024 * 1024)
+	sizeKnown := false
 	if sizeStr != "" {
 		if parsed, err := parseSizeToBytes(sizeStr); err == nil && parsed > 0 {
 			cacheSize = parsed
+			sizeKnown = true
 		} else {
-			klog.Warningf("Failed to parse VFS cache size '%s', using default 20GB: %v", sizeStr, err)
+			klog.Warningf("Failed to parse VFS cache size '%s'; an existing cache keeps its size, a new one uses 20GB: %v", sizeStr, err)
 		}
 	}
-
-	// Store the cache size globally for later use
 	vfsCacheSize = cacheSize
 
 	klog.Infof("Setting up encrypted VFS cache: size=%d bytes, backing=%s, mount=%s",
@@ -89,14 +91,18 @@ func SetupVFSCache(sizeStr string, basePassphrase string, nodeID string) (string
 
 	// Check if already mounted
 	if isVFSCacheMounted(mountPath) {
-		// Check if resize is needed even though it's already mounted
-		if info, err := os.Stat(VFSCacheBackingFile); err == nil && info.Size() < cacheSize {
+		info, statErr := os.Stat(VFSCacheBackingFile)
+		if sizeKnown && statErr == nil && info.Size() < cacheSize {
 			klog.Infof("VFS cache mounted at %s but backing file (%d bytes) is smaller than configured size (%d bytes), unmounting to resize",
 				mountPath, info.Size(), cacheSize)
 			cleanupStaleVFSCache(mountPath)
-			// Fall through to re-setup with the new size
 		} else {
+			// Right size or larger: a shrink waits for the next clean restart
+			// rather than lazy-unmounting a live cache.
 			klog.Infof("VFS cache already mounted at %s", mountPath)
+			if statErr == nil {
+				vfsCacheSize = info.Size()
+			}
 			if err := pinAndVerifyCacheDir(mountPath); err != nil {
 				return "", err
 			}
@@ -181,10 +187,18 @@ func SetupVFSCache(sizeStr string, basePassphrase string, nodeID string) (string
 				VFSCacheBackingFile, err, nodeID, VFSCacheBackingFile, VFSCacheBackingFile)
 		}
 
-		// Resize if the configured size grew (e.g. Helm value changed).
-		// The filesystem is not yet mounted so resize2fs can run safely.
-		if err := resizeVFSCacheIfNeeded(loopDevice, cacheSize, passphrase, luksManager); err != nil {
-			klog.Warningf("Failed to resize VFS cache, continuing with existing size: %v", err)
+		// Converge to the configured size when known; the fs is not yet mounted,
+		// so resize2fs is safe. vfsCacheSize tracks what actually exists.
+		if sizeKnown {
+			actual, err := resizeVFSCacheIfNeeded(loopDevice, cacheSize, passphrase, luksManager)
+			if err != nil {
+				klog.Warningf("VFS cache left at its current size: %v", err)
+			}
+			if actual > 0 {
+				vfsCacheSize = actual
+			}
+		} else if info, serr := os.Stat(VFSCacheBackingFile); serr == nil {
+			vfsCacheSize = info.Size()
 		}
 	}
 
@@ -298,46 +312,286 @@ func cleanupStaleVFSCache(mountPath string) {
 	}
 }
 
-// resizeVFSCacheIfNeeded expands the VFS cache LUKS volume when the configured
-// size is larger than the current backing file. The LUKS device must already be
-// open and the filesystem must not yet be mounted when this is called.
-func resizeVFSCacheIfNeeded(loopDevice string, targetSize int64, passphrase string, luksManager *luks.LUKSManager) error {
-	info, err := os.Stat(VFSCacheBackingFile)
+const (
+	vfsCacheFSBlockAlign = 4096              // LUKS2/ext4 4K sector; keep payload aligned
+	minVFSCacheSize      = 128 * 1024 * 1024 // smaller is almost certainly a misconfig
+)
+
+// resizeVFSCacheIfNeeded converges the open, not-yet-mounted VFS cache to the
+// configured size, returning the actual size afterwards (unchanged on refusal).
+// Grow runs file→loop→LUKS→fs and shrink fs→LUKS→file; see the branches.
+func resizeVFSCacheIfNeeded(loopDevice string, targetFileSize int64, passphrase string, luksManager *luks.LUKSManager) (int64, error) {
+	mapper := VFSCacheMapperName
+	mappedDevice := luksManager.GetMappedDevicePath(mapper)
+
+	st, err := luksManager.GetLUKSMappingStatus(mapper)
 	if err != nil {
-		return fmt.Errorf("failed to stat VFS cache backing file: %w", err)
+		return 0, fmt.Errorf("cannot read VFS cache LUKS status: %w", err)
 	}
 
-	currentSize := info.Size()
-	if currentSize >= targetSize {
-		klog.V(4).Infof("VFS cache size unchanged (%d bytes), no resize needed", currentSize)
+	// A stale mapping on a different loop can survive cleanup; resizing through
+	// our loop then would corrupt data.
+	if st.BackingDevice != "" && loopDevice != "" && st.BackingDevice != loopDevice {
+		return 0, fmt.Errorf("VFS cache LUKS mapping is backed by %s, not the loop device %s just opened; skipping resize",
+			st.BackingDevice, loopDevice)
+	}
+
+	offsetBytes := st.OffsetSectors * 512
+	if offsetBytes < 1<<20 || offsetBytes > 64<<20 {
+		return 0, fmt.Errorf("implausible VFS cache LUKS data offset %d bytes; skipping resize", offsetBytes)
+	}
+
+	currentPayload := st.SizeSectors * 512
+	currentFileSize := offsetBytes + currentPayload
+
+	if targetFileSize < minVFSCacheSize {
+		return currentFileSize, fmt.Errorf("configured VFS cache size %d bytes is below the %d-byte minimum; keeping current size",
+			targetFileSize, minVFSCacheSize)
+	}
+	targetPayload := (targetFileSize - offsetBytes) / vfsCacheFSBlockAlign * vfsCacheFSBlockAlign
+	exactFileSize := offsetBytes + targetPayload
+
+	switch {
+	// A sub-block difference is rounding, not a real change. fsck/resize2fs run
+	// only to finish an interrupted grow (fs smaller than the mapping).
+	case targetPayload-currentPayload < vfsCacheFSBlockAlign && currentPayload-targetPayload < vfsCacheFSBlockAlign:
+		klog.V(4).Infof("VFS cache size unchanged (%d bytes), no resize needed", currentFileSize)
+		if fsBytes, err := ext4SizeBytes(mappedDevice); err == nil && currentPayload-fsBytes >= vfsCacheFSBlockAlign {
+			if err := fsckExt4(mappedDevice); err != nil {
+				return currentFileSize, fmt.Errorf("fsck of VFS cache failed, leaving size unchanged: %w", err)
+			}
+			if out, rerr := runFSCmd("resize2fs", mappedDevice); rerr != nil {
+				return currentFileSize, fmt.Errorf("failed to grow VFS cache filesystem to the LUKS device: %v (%s)", rerr, out)
+			}
+		}
+		return currentFileSize, nil
+
+	case targetPayload > currentPayload:
+		klog.Infof("Growing VFS cache from %d to %d bytes", currentFileSize, exactFileSize)
+		if err := fsckExt4(mappedDevice); err != nil {
+			return currentFileSize, fmt.Errorf("fsck of VFS cache failed, leaving size unchanged: %w", err)
+		}
+		if err := os.Truncate(VFSCacheBackingFile, exactFileSize); err != nil {
+			return currentFileSize, fmt.Errorf("failed to expand VFS cache backing file: %w", err)
+		}
+		if out, err := runFSCmd("losetup", "-c", loopDevice); err != nil {
+			return currentFileSize, fmt.Errorf("failed to refresh loop device %s: %v (%s)", loopDevice, err, out)
+		}
+		if err := luksManager.ResizeLUKS(mapper, passphrase); err != nil {
+			return currentFileSize, fmt.Errorf("failed to resize LUKS VFS cache: %w", err)
+		}
+		if out, err := runFSCmd("resize2fs", mappedDevice); err != nil {
+			return currentFileSize, fmt.Errorf("failed to grow VFS cache filesystem: %v (%s)", err, out)
+		}
+		klog.Infof("Successfully grew VFS cache to %d bytes", exactFileSize)
+		return exactFileSize, nil
+
+	default: // shrink
+		if st.BackingDevice == "" {
+			return currentFileSize, fmt.Errorf("cannot confirm the VFS cache LUKS mapping's backing device; refusing to shrink")
+		}
+		klog.Infof("Shrinking VFS cache from %d to %d bytes", currentFileSize, exactFileSize)
+		if err := fsckExt4(mappedDevice); err != nil {
+			return currentFileSize, fmt.Errorf("fsck of VFS cache failed, leaving size unchanged: %w", err)
+		}
+		if vfsCacheHasUnuploadedData(mappedDevice) {
+			return currentFileSize, fmt.Errorf("VFS cache holds writes not yet uploaded to S3; refusing to shrink until they drain (a kill mid-shrink could lose the only copy) — let the cache finish uploading, then retry")
+		}
+		// shrinkExt4 refuses (fs untouched) if the data would not fit.
+		if err := shrinkExt4(mappedDevice, VFSCacheBackingFile, targetPayload); err != nil {
+			return currentFileSize, err
+		}
+		if err := luksManager.ResizeLUKSTo(mapper, passphrase, targetPayload/512); err != nil {
+			return currentFileSize, fmt.Errorf("failed to shrink LUKS VFS cache: %w", err)
+		}
+		// Backing file is cut last; an oversized file on failure is wasted space,
+		// not data loss, so report the real (smaller) size.
+		if err := os.Truncate(VFSCacheBackingFile, exactFileSize); err != nil {
+			klog.Warningf("Shrank VFS cache but could not truncate backing file to %d bytes: %v", exactFileSize, err)
+		} else if out, err := runFSCmd("losetup", "-c", loopDevice); err != nil {
+			klog.Warningf("Shrank VFS cache but could not refresh loop device %s: %v (%s)", loopDevice, err, out)
+		}
+		klog.Infof("Successfully shrank VFS cache to %d bytes", exactFileSize)
+		return exactFileSize, nil
+	}
+}
+
+// runFSCmd runs a filesystem tool under the C locale (stable output) and returns
+// the trimmed combined output.
+func runFSCmd(name string, args ...string) (string, error) {
+	cmd := exec.Command(name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// fsckExt4 runs a forced e2fsck, required before resize2fs once a filesystem has
+// been mounted since its last check. Exit < 4 is clean or corrected; 4+ is
+// unrepairable, so abort rather than resize over damage.
+func fsckExt4(device string) error {
+	cmd := exec.Command("e2fsck", "-f", "-p", device)
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
 		return nil
 	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		if code := ee.ExitCode(); code < 4 {
+			klog.Infof("e2fsck corrected VFS cache filesystem problems (exit %d)", code)
+			return nil
+		}
+		return fmt.Errorf("e2fsck exit %d: %s", ee.ExitCode(), strings.TrimSpace(string(out)))
+	}
+	return fmt.Errorf("could not run e2fsck: %v (%s)", err, strings.TrimSpace(string(out)))
+}
 
-	klog.Infof("Resizing VFS cache backing file from %d to %d bytes", currentSize, targetSize)
-
-	// Expand the sparse backing file
-	if err := os.Truncate(VFSCacheBackingFile, targetSize); err != nil {
-		return fmt.Errorf("failed to expand VFS cache backing file: %w", err)
+// shrinkExt4 shrinks the ext4 on device to at most targetBytes (a multiple of
+// 1024), refusing without touching it when the data would not fit or relocating
+// it could exhaust the host disk. Caller runs fsckExt4 first; fs not mounted.
+func shrinkExt4(device, backingFile string, targetBytes int64) error {
+	_, blockSize, err := ext4Geometry(device)
+	if err != nil {
+		return err
 	}
 
-	// Inform the loop device of the new file size
-	if out, err := exec.Command("losetup", "-c", loopDevice).CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to refresh loop device %s: %v (%s)", loopDevice, err, strings.TrimSpace(string(out)))
+	// Check the minimum ourselves so the log names used-vs-target.
+	minBlocks, err := ext4MinBlocks(device)
+	if err != nil {
+		return err
+	}
+	minBytes := minBlocks * blockSize
+	if minBytes > targetBytes {
+		return fmt.Errorf("VFS cache holds %d bytes of data, which does not fit the requested %d-byte cache; "+
+			"keeping the current size. Drain the cache to S3, or lower rclone-vfs-cache-max-size, before shrinking",
+			minBytes, targetBytes)
 	}
 
-	// Expand the LUKS container to fill the enlarged block device
-	if err := luksManager.ResizeLUKS(VFSCacheMapperName, passphrase); err != nil {
-		return fmt.Errorf("failed to resize LUKS VFS cache: %w", err)
+	if err := ensureShrinkHostSpace(backingFile, minBytes); err != nil {
+		return err
 	}
 
-	// Expand the ext4 filesystem to fill the enlarged LUKS device
-	mappedDevice := luksManager.GetMappedDevicePath(VFSCacheMapperName)
-	if out, err := exec.Command("resize2fs", mappedDevice).CombinedOutput(); err != nil {
-		return fmt.Errorf("failed to resize VFS cache filesystem: %v (%s)", err, strings.TrimSpace(string(out)))
+	if cur, err := ext4SizeBytes(device); err == nil && cur <= targetBytes {
+		return nil // already small enough
 	}
 
-	klog.Infof("Successfully resized VFS cache to %d bytes", targetSize)
+	// Suffix is required; a bare number means filesystem blocks. targetBytes is
+	// 4K-aligned, so /1024 is exact.
+	if out, err := runFSCmd("resize2fs", device, fmt.Sprintf("%dK", targetBytes/1024)); err != nil {
+		return fmt.Errorf("failed to shrink VFS cache filesystem: %v (%s)", err, out)
+	}
+
+	// Never let the LUKS mapping or backing file be cut below the real fs.
+	nowBytes, err := ext4SizeBytes(device)
+	if err != nil {
+		return err
+	}
+	if nowBytes > targetBytes {
+		return fmt.Errorf("VFS cache filesystem is %d bytes after shrink, larger than the %d-byte target; aborting", nowBytes, targetBytes)
+	}
 	return nil
+}
+
+// ext4SizeBytes returns an ext4 filesystem's size in bytes.
+func ext4SizeBytes(device string) (int64, error) {
+	blockCount, blockSize, err := ext4Geometry(device)
+	if err != nil {
+		return 0, err
+	}
+	return blockCount * blockSize, nil
+}
+
+// ext4Geometry reads an ext4 filesystem's block count and block size.
+func ext4Geometry(device string) (blockCount, blockSize int64, err error) {
+	out, err := runFSCmd("dumpe2fs", "-h", device)
+	if err != nil {
+		return 0, 0, fmt.Errorf("dumpe2fs %s failed: %v (%s)", device, err, out)
+	}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, "Block count:"); ok {
+			blockCount, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		} else if v, ok := strings.CutPrefix(line, "Block size:"); ok {
+			blockSize, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		}
+	}
+	if blockCount <= 0 || blockSize <= 0 {
+		return 0, 0, fmt.Errorf("could not parse ext4 geometry from dumpe2fs of %s", device)
+	}
+	return blockCount, blockSize, nil
+}
+
+// ext4MinBlocks returns resize2fs's estimate of the fewest blocks the data needs.
+func ext4MinBlocks(device string) (int64, error) {
+	out, err := runFSCmd("resize2fs", "-P", device)
+	if err != nil {
+		return 0, fmt.Errorf("resize2fs -P %s failed: %v (%s)", device, err, out)
+	}
+	// "Estimated minimum size of the filesystem: N" — last integer token (the
+	// version banner is on an earlier line).
+	fields := strings.Fields(out)
+	for i := len(fields) - 1; i >= 0; i-- {
+		if n, perr := strconv.ParseInt(fields[i], 10, 64); perr == nil {
+			return n, nil
+		}
+	}
+	return 0, fmt.Errorf("could not parse resize2fs -P output: %q", out)
+}
+
+// ensureShrinkHostSpace refuses a shrink that could run the sparse backing
+// file's host disk out of space mid-relocation. Newly allocated host blocks
+// cannot exceed either the data that moves (movableBytes) or the file's holes.
+func ensureShrinkHostSpace(backingFile string, movableBytes int64) error {
+	var fst syscall.Stat_t
+	if err := syscall.Stat(backingFile, &fst); err != nil {
+		return fmt.Errorf("cannot stat %s before shrink: %w", backingFile, err)
+	}
+	// st_blocks can exceed the size via metadata, so clamp holes at 0.
+	holes := fst.Size - fst.Blocks*512
+	if holes < 0 {
+		holes = 0
+	}
+	needed := movableBytes
+	if holes < needed {
+		needed = holes
+	}
+	if needed <= 0 {
+		return nil
+	}
+	var vfs syscall.Statfs_t
+	dir := filepath.Dir(backingFile)
+	if err := syscall.Statfs(dir, &vfs); err != nil {
+		return fmt.Errorf("statfs %s before shrink: %w", dir, err)
+	}
+	if avail := int64(vfs.Bavail) * int64(vfs.Bsize); avail < needed {
+		return fmt.Errorf("refusing to shrink the VFS cache: relocating up to %d bytes could need host space %s lacks (%d bytes free); "+
+			"free space, or run `fallocate -l $(stat -c %%s %s) %s` to fully back the file first", needed, dir, avail, backingFile, backingFile)
+	}
+	return nil
+}
+
+// vfsCacheHasUnuploadedData mounts the cache read-only at a temp dir and reports
+// whether any volume still holds writes not yet in S3. Errs towards true on any
+// uncertainty. The device must be fsck'd first; a read-only mount leaves the
+// superblock's clean state untouched.
+func vfsCacheHasUnuploadedData(mappedDevice string) bool {
+	tmp, err := os.MkdirTemp("", "vfs-cache-scan-")
+	if err != nil {
+		klog.Warningf("Could not create temp dir to scan VFS cache for unuploaded data: %v", err)
+		return true
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+
+	if out, err := runFSCmd("mount", "-o", "ro", mappedDevice, tmp); err != nil {
+		klog.Warningf("Could not mount VFS cache read-only to scan for unuploaded data: %v (%s)", err, out)
+		return true
+	}
+	defer func() {
+		if out, err := runFSCmd("umount", tmp); err != nil {
+			klog.Warningf("Could not unmount temporary VFS cache scan dir %s: %v (%s)", tmp, err, out)
+		}
+	}()
+
+	return len(volumesWithUnuploadedDataAt(tmp)) > 0
 }
 
 // Helper functions (these might already exist in syncmanager.go, but included for completeness)

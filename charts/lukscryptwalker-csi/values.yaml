@@ -67,8 +67,15 @@ node:
   # Check with: readlink -f /var/lib/kubelet
   kubeletDir: /var/lib/kubelet
 
-  # VFS cache configuration
-  vfsCacheSize: "20G"  # Size of the encrypted LUKS volume for VFS cache
+  # Size of the encrypted LUKS VFS cache volume (minimum 128M). Rolling the node
+  # pods after a change resizes it in place, up or down; a downsize applies only
+  # once the cached contents fit (drain or lower rclone-vfs-cache-max-size first).
+  vfsCacheSize: "20G"
+
+  # Startup-probe grace for the driver container, in 2s periods. The cache
+  # resize runs before the gRPC server; raise this before a large shrink so it
+  # is not killed mid-resize.
+  startupProbeFailureThreshold: 60
 
   # Take file mtimes from the S3 listing instead of each object's metadata.
   # Metadata is not returned by a listing, so reading it costs one HEAD per

@@ -177,6 +177,67 @@ func (lm *LUKSManager) ResizeLUKS(mapperName, passphrase string) error {
 	return nil
 }
 
+// ResizeLUKSTo resizes a LUKS mapping to an exact size in 512-byte sectors.
+// Shrinking needs an explicit size: a bare `resize` grows to fill the (still
+// larger) loop device, which is only truncated afterwards.
+func (lm *LUKSManager) ResizeLUKSTo(mapperName, passphrase string, sizeSectors int64) error {
+	if !lm.IsLUKSOpened(mapperName) {
+		return fmt.Errorf("LUKS device %s is not opened", mapperName)
+	}
+	if sizeSectors <= 0 {
+		return fmt.Errorf("invalid LUKS resize size %d sectors", sizeSectors)
+	}
+
+	klog.Infof("Resizing LUKS device %s to %d sectors", mapperName, sizeSectors)
+
+	if err := runCryptsetup(passphrase, "resize", "--size", strconv.FormatInt(sizeSectors, 10), mapperName); err != nil {
+		return fmt.Errorf("failed to resize LUKS device %s to %d sectors: %v", mapperName, sizeSectors, err)
+	}
+
+	return nil
+}
+
+// LUKSMappingStatus is the layout of an open LUKS mapping: data offset and
+// payload size (512-byte sectors) and the backing device it sits on.
+type LUKSMappingStatus struct {
+	OffsetSectors int64
+	SizeSectors   int64
+	BackingDevice string
+}
+
+// GetLUKSMappingStatus reads an open mapping's layout from `cryptsetup status`.
+func (lm *LUKSManager) GetLUKSMappingStatus(mapperName string) (LUKSMappingStatus, error) {
+	out, err := exec.Command(CryptsetupCmd, "status", mapperName).Output()
+	if err != nil {
+		return LUKSMappingStatus{}, fmt.Errorf("cryptsetup status %s failed: %v", mapperName, err)
+	}
+	return parseLUKSStatus(string(out), mapperName)
+}
+
+// parseLUKSStatus extracts the offset, payload size and backing device. It keys
+// on the first token so "sector size:" cannot be mistaken for "size:".
+func parseLUKSStatus(out, mapperName string) (LUKSMappingStatus, error) {
+	var st LUKSMappingStatus
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "offset:":
+			st.OffsetSectors, _ = strconv.ParseInt(fields[1], 10, 64)
+		case "size:":
+			st.SizeSectors, _ = strconv.ParseInt(fields[1], 10, 64)
+		case "device:":
+			st.BackingDevice = fields[1]
+		}
+	}
+	if st.SizeSectors <= 0 {
+		return st, fmt.Errorf("could not parse payload size from cryptsetup status of %s", mapperName)
+	}
+	return st, nil
+}
+
 // GetLUKSDeviceSize returns the size of the underlying LUKS device in bytes
 func (lm *LUKSManager) GetLUKSDeviceSize(devicePath string) (int64, error) {
 	cmd := exec.Command("blockdev", "--getsize64", devicePath)
