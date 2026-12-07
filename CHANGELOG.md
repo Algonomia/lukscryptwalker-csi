@@ -15,6 +15,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `storageClasses[].secret` and `s3StorageClasses[].secret` are now optional, and the node
   container sets an explicit `command` so env-injecting webhooks can wrap it. The node refuses to start if the
   variable still holds an unresolved `vault:` reference.
+- **The encrypted VFS cache volume can now be shrunk, not only grown.** Changing
+  `node.vfsCacheSize` and rolling the node pods resizes the existing
+  `vfs-cache.luks` in place in either direction: the filesystem, LUKS mapping and
+  backing file are converged to the new size. A downsize shrinks the filesystem
+  first and is refused — leaving the cache untouched at its current size — when
+  the cached contents would not fit, so unuploaded writes are never truncated
+  away. It is likewise refused while the cache still holds writes not yet
+  uploaded to S3 (`resize2fs` is not crash-safe, so a kill mid-shrink could lose
+  the only copy) and when relocating the cached data could run the host disk out
+  of space, since the backing file is sparse (the same overcommit that caused
+  past `can't read superblock` failures). The resize applies on
+  node-pod restart, before the gRPC server starts, so drain the cache or lower
+  `rclone-vfs-cache-max-size` before shrinking a busy node; a large shrink can be
+  slow, so raise the new `node.startupProbeFailureThreshold` first to avoid a kill
+  mid-resize. The configured size has a 128M floor, and an unparseable
+  `node.vfsCacheSize` now leaves an existing cache at its current size instead of
+  resizing toward the 20G default.
 
 ### Changed
 - The node takes a volume's LUKS secret reference from its PV (`nodeStageSecretRef`) when
@@ -23,6 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   namespace is now an explicit error.
 
 ### Fixed
+- **The VFS cache no longer fails to resize after it has been mounted.**
+  `resize2fs` refuses to touch a filesystem that has been mounted since its last
+  check — i.e. after essentially any normal mount, not only an unclean kill —
+  which the grow path did not account for: it enlarged the backing file and LUKS
+  device but the filesystem grow then failed, and because the file already
+  matched the target it was never retried, so the extra space stayed unusable.
+  The driver now runs `e2fsck -f` before every resize. The resize also confirms
+  the LUKS mapping is backed by the loop device it just opened before touching
+  anything, so a stale mapping that survived cleanup cannot be resized through
+  the wrong device.
 - **A LUKS volume can no longer be reformatted after a read error.** `NodeStageVolume`
   ran `mkfs` whenever `blkid` exited non-zero, and `blkid` also exits non-zero when it
   cannot read the device. The driver now formats only when `blkid -p` reports no
