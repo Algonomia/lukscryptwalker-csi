@@ -34,7 +34,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slow, so raise the new `node.startupProbeFailureThreshold` first to avoid a kill
   mid-resize. The configured size has a 128M floor, and an unparseable
   `node.vfsCacheSize` now leaves an existing cache at its current size instead of
-  resizing toward the 20G default.
+  resizing toward the 20G default. The Helm chart no longer hard-fails an upgrade
+  that lowers `node.vfsCacheSize` (the `*-vfs-cache-config` ConfigMap it used to
+  track the previous size is removed); the driver now enforces shrink safety at
+  runtime.
 
 ### Changed
 - The node takes a volume's LUKS secret reference and `passphraseKey` from its PV
