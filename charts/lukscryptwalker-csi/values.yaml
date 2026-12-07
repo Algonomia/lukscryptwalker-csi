@@ -129,9 +129,11 @@ node:
   # Extra environment variables for the node plugin container. Setting
   # LUKS_PASSPHRASE here replaces the LUKS Kubernetes secret: it is used for
   # the node VFS cache and for every StorageClass without a `secret`.
-  # Example with bank-vaults (also set the vault.security.banzaicloud.io/*
-  # podAnnotations, `secret.create: false` and drop `secret` from the
-  # StorageClasses):
+  # Its value must never change, and on an existing install it must be the
+  # current secret's passphrase: see "Passphrase from the environment" in the
+  # README. Example for a new install with bank-vaults (also set the
+  # vault.security.banzaicloud.io/* podAnnotations, `secret.create: false`
+  # and drop `secret` from the StorageClasses):
   #   - name: LUKS_PASSPHRASE
   #     value: "vault:secret/data/lukscryptwalker#passphrase"
   extraEnv: []
