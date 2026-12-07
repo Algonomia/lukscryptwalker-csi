@@ -19,6 +19,7 @@ func TestGetVolumeParametersSecretFromPV(t *testing.T) {
 		Parameters: map[string]string{
 			secrets.SecretNameKey:      "sc-secret",
 			secrets.SecretNamespaceKey: "sc-ns",
+			secrets.PassphraseKeyParam: "sc-key",
 			"fsType":                   "ext4",
 		},
 	})
@@ -26,19 +27,24 @@ func TestGetVolumeParametersSecretFromPV(t *testing.T) {
 		return &corev1.PersistentVolume{Spec: corev1.PersistentVolumeSpec{
 			StorageClassName: "sc",
 			PersistentVolumeSource: corev1.PersistentVolumeSource{
-				CSI: &corev1.CSIPersistentVolumeSource{NodeStageSecretRef: ref},
+				CSI: &corev1.CSIPersistentVolumeSource{
+					NodeStageSecretRef: ref,
+					VolumeAttributes:   map[string]string{secrets.PassphraseKeyParam: "pv-key"},
+				},
 			},
 		}}
 	}
 
 	params, err := getVolumeParameters(context.Background(), clientset, pv(&corev1.SecretReference{Name: "pv-secret", Namespace: "pv-ns"}))
-	if err != nil || params[secrets.SecretNameKey] != "pv-secret" || params[secrets.SecretNamespaceKey] != "pv-ns" || params["fsType"] != "ext4" {
+	if err != nil || params[secrets.SecretNameKey] != "pv-secret" || params[secrets.SecretNamespaceKey] != "pv-ns" ||
+		params[secrets.PassphraseKeyParam] != "pv-key" || params["fsType"] != "ext4" {
 		t.Fatalf("PV with secret ref: got %v, %v", params, err)
 	}
 
 	// Without one (e.g. a static PV), the StorageClass reference still applies.
 	params, err = getVolumeParameters(context.Background(), clientset, pv(nil))
-	if err != nil || params[secrets.SecretNameKey] != "sc-secret" || params[secrets.SecretNamespaceKey] != "sc-ns" {
+	if err != nil || params[secrets.SecretNameKey] != "sc-secret" || params[secrets.SecretNamespaceKey] != "sc-ns" ||
+		params[secrets.PassphraseKeyParam] != "sc-key" {
 		t.Fatalf("PV without secret ref: got %v, %v", params, err)
 	}
 }

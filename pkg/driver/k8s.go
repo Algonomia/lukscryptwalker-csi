@@ -63,8 +63,8 @@ func getStorageClassParameters(ctx context.Context, clientset kubernetes.Interfa
 }
 
 // getVolumeParameters returns the StorageClass parameters of a PV, with the
-// LUKS secret reference taken from the PV when it has one: the provisioner
-// records it there once, while the StorageClass may have been recreated since.
+// LUKS secret reference and passphraseKey taken from the PV when it has a
+// reference: the StorageClass may have been recreated since provisioning.
 func getVolumeParameters(ctx context.Context, clientset kubernetes.Interface, pv *corev1.PersistentVolume) (map[string]string, error) {
 	scParams, err := getStorageClassParameters(ctx, clientset, pv.Spec.StorageClassName)
 	if err != nil || pv.Spec.CSI == nil || pv.Spec.CSI.NodeStageSecretRef == nil {
@@ -78,6 +78,9 @@ func getVolumeParameters(ctx context.Context, clientset kubernetes.Interface, pv
 	}
 	params[secrets.SecretNameKey] = ref.Name
 	params[secrets.SecretNamespaceKey] = ref.Namespace
+	if key, ok := pv.Spec.CSI.VolumeAttributes[secrets.PassphraseKeyParam]; ok {
+		params[secrets.PassphraseKeyParam] = key
+	}
 	return params, nil
 }
 
