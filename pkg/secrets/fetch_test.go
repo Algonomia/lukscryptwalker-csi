@@ -22,12 +22,19 @@ func TestLoadEnvPassphrase(t *testing.T) {
 	}
 
 	// Unresolved bank-vaults references must be refused, not used as the key.
-	for _, ref := range []string{"vault:secret/data/x#p", ">>vault:secret/data/x#p", "${vault:secret/data/x#p}"} {
+	for _, ref := range []string{"vault:secret/data/x#p", ">>vault:secret/data/x#p", "${vault:secret/data/x#p}",
+		"${>>vault:secret/data/x#p}", "pre-${vault:secret/data/x#p}-post"} {
 		envPassphrase = ""
 		t.Setenv(PassphraseEnvVar, ref)
 		if _, err := LoadEnvPassphrase(); err == nil || envPassphrase != "" {
 			t.Fatalf("%q: want an error and no passphrase, got err=%v", ref, err)
 		}
+	}
+
+	// A real passphrase may contain "vault:" anywhere but at the start.
+	t.Setenv(PassphraseEnvVar, "my-vault:pass")
+	if p, err := LoadEnvPassphrase(); err != nil || p != "my-vault:pass" {
+		t.Fatalf("got %q, %v; want my-vault:pass", p, err)
 	}
 }
 

@@ -3,6 +3,7 @@ package secrets
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
 	"k8s.io/client-go/kubernetes"
@@ -35,6 +36,10 @@ const (
 	S3ForcePathStyleKey  = "s3-force-path-style"
 )
 
+// inlineVaultRef matches bank-vaults inline references: ${vault:...},
+// ${>vault:...}, ${>>vault:...} (same prefix as its inlineMutationRegex).
+var inlineVaultRef = regexp.MustCompile(`\$\{>{0,2}vault:`)
+
 // envPassphrase is set by LoadEnvPassphrase and used for volumes that have
 // no node-stage secret reference.
 var envPassphrase string
@@ -49,8 +54,7 @@ func LoadEnvPassphrase() (string, error) {
 	if err := os.Unsetenv(PassphraseEnvVar); err != nil {
 		return "", err
 	}
-	// bank-vaults forms: vault:..., >>vault:..., ${vault:...}
-	if strings.Contains(p, "vault:") {
+	if strings.HasPrefix(p, "vault:") || strings.HasPrefix(p, ">>vault:") || inlineVaultRef.MatchString(p) {
 		return "", fmt.Errorf("%s holds an unresolved Vault reference: is the injection webhook mutating this pod?",
 			PassphraseEnvVar)
 	}
