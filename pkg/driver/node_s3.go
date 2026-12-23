@@ -2033,27 +2033,60 @@ func (ns *NodeServer) expectedFSName(volumeID string) string {
 	return rclone.FSNameForVolume(volumeID)
 }
 
-// A read probe parked this long is itself the symptom: the mount is wedged, and
-// reporting it healthy while the probe never returns hides that forever.
+// A read probe parked this long with no listing progress is itself the
+// symptom: the mount is wedged, and reporting it healthy while the probe never
+// returns hides that forever.
 const vfsProbeStuckAfter = 2 * time.Minute
 
-// probeMountReadsFn and dirCacheRefreshFn are overridable in tests.
+// vfsProbeGiveUpAfter caps how long progress can excuse a probe: the listed
+// count is node-wide, so another volume's listing could hide a wedge here.
+const vfsProbeGiveUpAfter = 30 * time.Minute
+
+const (
+	// listedSampleTimeout bounds the core/stats read the checker tick waits on.
+	listedSampleTimeout = 5 * time.Second
+	// listedSampleMaxAge lets one sample serve every probe checked in a tick.
+	listedSampleMaxAge = 10 * time.Second
+)
+
+// Overridable in tests.
 var (
 	probeMountReadsFn = probeMountReads
 	dirCacheRefreshFn = (*S3SyncManager).dirCacheRefresh
+	listedEntriesFn   = rclone.ListedEntries
 )
 
-// probeStuckFor is how long a probe started at started has been blocked on the
-// mount itself. Time behind a directory-cache refresh does not count: after a
-// re-mount the readdir lists cold directories, minutes for a huge one.
-func probeStuckFor(started time.Time, refreshing bool, refreshEnded, now time.Time) time.Duration {
+// vfsProbe is a read probe in flight. Only the checker goroutine touches its
+// fields; the probe goroutine just removes it from vfsProbesInFlight.
+type vfsProbe struct {
+	started    time.Time
+	progressAt time.Time // when rclone's listed count was last seen to grow
+	listed     int64     // the count at the last sample
+	sampled    bool
+}
+
+// noteListing records listing progress since the previous sample.
+func (p *vfsProbe) noteListing(n int64, now time.Time) {
+	if p.sampled && n > p.listed {
+		p.progressAt = now
+	}
+	p.listed, p.sampled = n, true
+}
+
+// stuckFor is how long the probe has been blocked on the mount itself. Time
+// behind a directory-cache refresh, or while listings progress, does not
+// count: a cold directory of 256k entries takes minutes to list from S3.
+func (p *vfsProbe) stuckFor(refreshing bool, refreshEnded, now time.Time) time.Duration {
 	if refreshing {
 		return 0
 	}
-	if refreshEnded.After(started) {
-		started = refreshEnded
+	since := p.started
+	for _, t := range []time.Time{p.progressAt, refreshEnded} {
+		if t.After(since) {
+			since = t
+		}
 	}
-	return now.Sub(started)
+	return now.Sub(since)
 }
 
 // mountVFSResponsive reports whether a FUSE mount can serve real reads,
@@ -2061,20 +2094,15 @@ func probeStuckFor(started time.Time, refreshing bool, refreshEnded, now time.Ti
 // out as healthy (slow backend), and runs one probe per path at a time.
 func (ns *NodeServer) mountVFSResponsive(globalmountPath, volumeID string) bool {
 	refreshing, refreshEnded := dirCacheRefreshFn(ns.s3SyncMgr, volumeID)
-	if prev, inFlight := ns.vfsProbesInFlight.Load(globalmountPath); inFlight {
-		if stuck := probeStuckFor(prev.(time.Time), refreshing, refreshEnded, time.Now()); stuck > vfsProbeStuckAfter {
-			klog.Warningf("S3 mount %s: read probe has been blocked for %s (wedged FUSE); treating as unresponsive",
-				globalmountPath, stuck.Round(time.Second))
-			return false
-		}
-		return true
+	if v, inFlight := ns.vfsProbesInFlight.Load(globalmountPath); inFlight {
+		return !ns.probeWedged(globalmountPath, v.(*vfsProbe), refreshing, refreshEnded)
 	}
 	// The refresh is listing these directories already; a probe would only
 	// list them again. A zombie fails the refresh fast, closing this window.
 	if refreshing {
 		return true
 	}
-	if _, raced := ns.vfsProbesInFlight.LoadOrStore(globalmountPath, time.Now()); raced {
+	if _, raced := ns.vfsProbesInFlight.LoadOrStore(globalmountPath, &vfsProbe{started: time.Now()}); raced {
 		return true
 	}
 
@@ -2090,6 +2118,39 @@ func (ns *NodeServer) mountVFSResponsive(globalmountPath, volumeID string) bool 
 	case <-time.After(5 * time.Second):
 		return true
 	}
+}
+
+// probeWedged reports whether a probe still in flight proves the mount wedged.
+func (ns *NodeServer) probeWedged(globalmountPath string, p *vfsProbe, refreshing bool, refreshEnded time.Time) bool {
+	now := time.Now()
+	if age := now.Sub(p.started); age > vfsProbeGiveUpAfter {
+		klog.Warningf("S3 mount %s: read probe has been blocked for %s (wedged FUSE); treating as unresponsive",
+			globalmountPath, age.Round(time.Second))
+		return true
+	}
+	if !refreshing {
+		if n, ok := ns.listedEntries(); ok {
+			p.noteListing(n, now)
+		}
+	}
+	stuck := p.stuckFor(refreshing, refreshEnded, now)
+	if stuck <= vfsProbeStuckAfter {
+		return false
+	}
+	klog.Warningf("S3 mount %s: read probe has been blocked for %s, %s with no listing progress (wedged FUSE); "+
+		"treating as unresponsive", globalmountPath, now.Sub(p.started).Round(time.Second), stuck.Round(time.Second))
+	return true
+}
+
+// listedEntries samples rclone's listed-entries count, reusing a sample younger
+// than listedSampleMaxAge so a tick makes at most one call.
+func (ns *NodeServer) listedEntries() (int64, bool) {
+	s := &ns.listedSample
+	if s.at.IsZero() || time.Since(s.at) > listedSampleMaxAge {
+		s.n, s.ok = listedEntriesFn(listedSampleTimeout)
+		s.at = time.Now()
+	}
+	return s.n, s.ok
 }
 
 // abortFUSEConnection aborts the kernel FUSE connections backing mountPoint via

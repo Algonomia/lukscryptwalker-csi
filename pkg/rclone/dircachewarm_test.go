@@ -115,3 +115,36 @@ func TestDirCacheRefreshState(t *testing.T) {
 		t.Errorf("end time %v predates the refresh start %v", ended, before)
 	}
 }
+
+// "dir": "" made every refresh a silent no-op: rclone resolved it to a missing
+// entry and reported that in result while the call succeeded.
+func TestTreeRefreshParams(t *testing.T) {
+	params := treeRefreshParams("pv-1:")
+	if _, ok := params["dir"]; ok {
+		t.Errorf("params carry a dir key; rclone refreshes the root only when none is given: %v", params)
+	}
+	if params["fs"] != "pv-1:" || params["recursive"] != "true" {
+		t.Errorf("params = %v, want fs=pv-1: recursive=true", params)
+	}
+}
+
+func TestRefreshResultErr(t *testing.T) {
+	tests := []struct {
+		name    string
+		out     map[string]interface{}
+		wantErr bool
+	}{
+		{"root refreshed", map[string]interface{}{"result": map[string]interface{}{"": "OK"}}, false},
+		{"the old no-op", map[string]interface{}{"result": map[string]interface{}{"": "file does not exist"}}, true},
+		{"one directory failed", map[string]interface{}{"result": map[string]interface{}{"a": "OK", "b": "EIO"}}, true},
+		{"no result", map[string]interface{}{}, true},
+		{"nil reply", nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := refreshResultErr(tt.out); (err != nil) != tt.wantErr {
+				t.Errorf("refreshResultErr() = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}

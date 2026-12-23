@@ -879,17 +879,38 @@ func (mm *MountManager) refreshVFS() {
 // resolves to one ListR sweep and restamps every subdirectory it walks, so the
 // whole tree is renewed by a single paginated listing. Caller holds refreshMu.
 func (mm *MountManager) refreshTree() {
-	refreshParams := map[string]interface{}{
-		"fs":        mm.cryptConfigName + ":",
-		"dir":       "",
-		"recursive": "true",
-	}
 	start := time.Now()
-	if _, err := RPCWithTimeout("vfs/refresh", refreshParams, rpcRefreshTimeout); err != nil {
+	result, err := RPCWithTimeout("vfs/refresh", treeRefreshParams(mm.cryptConfigName+":"), rpcRefreshTimeout)
+	if err == nil {
+		err = refreshResultErr(result.Output)
+	}
+	if err != nil {
 		klog.Warningf("vfs/refresh failed for volume %s: %v", mm.volumeID, err)
 		return
 	}
-	klog.V(4).Infof("Volume %s: directory cache refreshed in %s", mm.volumeID, time.Since(start))
+	klog.Infof("Volume %s: directory cache refreshed in %s", mm.volumeID, time.Since(start).Round(time.Millisecond))
+}
+
+// treeRefreshParams asks for a recursive refresh from the root. No "dir" key:
+// rclone takes the root path only when none is given, and "dir": "" resolves
+// to a missing entry, so nothing was re-listed.
+func treeRefreshParams(fsName string) map[string]interface{} {
+	return map[string]interface{}{"fs": fsName, "recursive": "true"}
+}
+
+// refreshResultErr reports the per-directory failures vfs/refresh returns in
+// its result map; the call itself succeeds regardless.
+func refreshResultErr(out map[string]interface{}) error {
+	result, ok := out["result"].(map[string]interface{})
+	if !ok || len(result) == 0 {
+		return fmt.Errorf("no per-directory result in the reply")
+	}
+	for dir, status := range result {
+		if status != "OK" {
+			return fmt.Errorf("refreshing %q: %v", "/"+dir, status)
+		}
+	}
+	return nil
 }
 
 // beginDirRefresh marks a directory-cache refresh in flight until the returned
@@ -1389,6 +1410,18 @@ func resolveUnder(root, realRoot, path string) string {
 		return path
 	}
 	return filepath.Join(realRoot, rel)
+}
+
+// ListedEntries returns how many directory entries rclone has listed, summed
+// over the process. It grows page by page during a listing, so a flat count
+// means no listing is making progress.
+func ListedEntries(timeout time.Duration) (int64, bool) {
+	result, err := RPCWithTimeout("core/stats", map[string]interface{}{"short": true}, timeout)
+	if err != nil || result == nil || result.Output == nil {
+		return 0, false
+	}
+	n, ok := result.Output["listed"].(float64)
+	return int64(n), ok
 }
 
 // hasActiveTransfers returns true if rclone is currently uploading files

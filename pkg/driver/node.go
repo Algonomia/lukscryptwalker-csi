@@ -61,8 +61,15 @@ type NodeServer struct {
 	strandedRetry sync.Map
 	// vfsProbesInFlight caps the zombie-mount readdir probe at one goroutine
 	// per mount path, so a wedged FUSE can't leak one on every checker tick.
-	// Values are the probe's start time; see vfsProbeStuckAfter.
+	// Values are *vfsProbe; see vfsProbeStuckAfter.
 	vfsProbesInFlight sync.Map
+	// listedSample memoizes rclone's listed-entries count for one checker
+	// tick. Checker goroutine only.
+	listedSample struct {
+		at time.Time
+		n  int64
+		ok bool
+	}
 	// zombieVFSStrikes (volumeID → int) counts consecutive ticks on which a
 	// live FUSE mount had no VFS registered in rclone.
 	zombieVFSStrikes sync.Map
