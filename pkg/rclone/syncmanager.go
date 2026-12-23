@@ -130,6 +130,8 @@ type MountManager struct {
 	stopCacheMon    chan struct{} // Signals the background cache monitor to stop
 	stopMonOnce     sync.Once     // Guards stopCacheMon close so it is safe to call from both Unmount and reconcile
 	refreshMu       sync.Mutex    // Serializes refreshVFS calls to prevent concurrent forget/refresh races
+	dirRefreshing   atomic.Int32  // Directory-cache refreshes in flight; see DirCacheRefresh
+	dirRefreshEnded atomic.Int64  // UnixNano when the last directory-cache refresh ended
 }
 
 // StopCacheMonitor stops the background cache monitor without unmounting.
@@ -863,6 +865,7 @@ func (mm *MountManager) hasStaleVFSCache() bool {
 func (mm *MountManager) refreshVFS() {
 	mm.refreshMu.Lock()
 	defer mm.refreshMu.Unlock()
+	defer mm.beginDirRefresh()()
 
 	// Forget in-memory directory cache so rclone drops any stale Items
 	if _, err := RPCWithTimeout("vfs/forget", map[string]interface{}{"fs": mm.cryptConfigName + ":"}, rpcRefreshTimeout); err != nil {
@@ -887,6 +890,30 @@ func (mm *MountManager) refreshTree() {
 		return
 	}
 	klog.V(4).Infof("Volume %s: directory cache refreshed in %s", mm.volumeID, time.Since(start))
+}
+
+// beginDirRefresh marks a directory-cache refresh in flight until the returned
+// func runs.
+func (mm *MountManager) beginDirRefresh() (end func()) {
+	mm.dirRefreshing.Add(1)
+	return func() {
+		// Stamp before the decrement: a reader that sees none in flight must
+		// also see when the last one ended.
+		mm.dirRefreshEnded.Store(time.Now().UnixNano())
+		mm.dirRefreshing.Add(-1)
+	}
+}
+
+// DirCacheRefresh reports whether a directory-cache refresh is in flight and
+// when the last one ended. A FUSE readdir can wait out its whole listing.
+func (mm *MountManager) DirCacheRefresh() (inFlight bool, lastEnded time.Time) {
+	if mm.dirRefreshing.Load() > 0 {
+		return true, time.Time{}
+	}
+	if ns := mm.dirRefreshEnded.Load(); ns != 0 {
+		lastEnded = time.Unix(0, ns)
+	}
+	return false, lastEnded
 }
 
 // Background dir-cache renewal. Without it the cache simply expires and the
@@ -938,7 +965,9 @@ func (mm *MountManager) dirCacheWarmer() {
 				continue
 			}
 			mm.refreshMu.Lock()
+			end := mm.beginDirRefresh()
 			mm.refreshTree()
+			end()
 			mm.refreshMu.Unlock()
 		}
 	}

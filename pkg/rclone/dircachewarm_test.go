@@ -92,3 +92,26 @@ func TestOpenFilesUnder(t *testing.T) {
 		t.Error("file with no open descriptor was reported as open (it would never be evicted)")
 	}
 }
+
+// Health checks read this to tell a probe queued behind a listing from a wedge.
+func TestDirCacheRefreshState(t *testing.T) {
+	mm := &MountManager{}
+	if inFlight, ended := mm.DirCacheRefresh(); inFlight || !ended.IsZero() {
+		t.Fatalf("fresh manager: got inFlight=%v ended=%v, want idle with no history", inFlight, ended)
+	}
+
+	before := time.Now()
+	end := mm.beginDirRefresh()
+	if inFlight, _ := mm.DirCacheRefresh(); !inFlight {
+		t.Fatal("refresh in flight not reported")
+	}
+	end()
+
+	inFlight, ended := mm.DirCacheRefresh()
+	if inFlight {
+		t.Fatal("refresh still reported in flight after it ended")
+	}
+	if ended.Before(before) {
+		t.Errorf("end time %v predates the refresh start %v", ended, before)
+	}
+}

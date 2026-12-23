@@ -185,6 +185,18 @@ func (sm *S3SyncManager) isVolumeSetupInProgress(volumeID string) bool {
 	return sm.volumesInSetup[volumeID]
 }
 
+// dirCacheRefresh reports the volume's directory-cache refresh state; none
+// without a live manager.
+func (sm *S3SyncManager) dirCacheRefresh(volumeID string) (inFlight bool, lastEnded time.Time) {
+	sm.mutex.RLock()
+	mm := sm.mountManagers[volumeID]
+	sm.mutex.RUnlock()
+	if mm == nil {
+		return false, time.Time{}
+	}
+	return mm.DirCacheRefresh()
+}
+
 // isS3Backend checks if the volume is configured for S3 backend
 func (ns *NodeServer) isS3Backend(volumeContext map[string]string) bool {
 	storageBackend, exists := volumeContext[StorageBackendParam]
@@ -780,7 +792,8 @@ func (ns *NodeServer) cleanupStaleS3Mounts() {
 
 		// statfs is FUSE-local, so a healthy-looking mount can be a cancelled-VFS
 		// zombie (real ops return EIO); probe it and reconcile if unresponsive.
-		if !isStaleFUSE && statErr == nil && !isMissingMount && !ns.mountVFSResponsive(globalmountPath) {
+		if !isStaleFUSE && statErr == nil && !isMissingMount &&
+			!ns.mountVFSResponsive(globalmountPath, ns.getVolumeIDFromVolData(volumeDir)) {
 			klog.Warningf("S3 mount %s passes statfs but fails directory reads (cancelled-VFS zombie); reconciling", globalmountPath)
 			isStaleFUSE = true
 		}
@@ -2024,23 +2037,51 @@ func (ns *NodeServer) expectedFSName(volumeID string) string {
 // reporting it healthy while the probe never returns hides that forever.
 const vfsProbeStuckAfter = 2 * time.Minute
 
+// probeMountReadsFn and dirCacheRefreshFn are overridable in tests.
+var (
+	probeMountReadsFn = probeMountReads
+	dirCacheRefreshFn = (*S3SyncManager).dirCacheRefresh
+)
+
+// probeStuckFor is how long a probe started at started has been blocked on the
+// mount itself. Time behind a directory-cache refresh does not count: after a
+// re-mount the readdir lists cold directories, minutes for a huge one.
+func probeStuckFor(started time.Time, refreshing bool, refreshEnded, now time.Time) time.Duration {
+	if refreshing {
+		return 0
+	}
+	if refreshEnded.After(started) {
+		started = refreshEnded
+	}
+	return now.Sub(started)
+}
+
 // mountVFSResponsive reports whether a FUSE mount can serve real reads,
 // catching a cancelled-VFS zombie that passes statfs but fails real ops. Times
 // out as healthy (slow backend), and runs one probe per path at a time.
-func (ns *NodeServer) mountVFSResponsive(globalmountPath string) bool {
-	if prev, inFlight := ns.vfsProbesInFlight.LoadOrStore(globalmountPath, time.Now()); inFlight {
-		if since := time.Since(prev.(time.Time)); since > vfsProbeStuckAfter {
+func (ns *NodeServer) mountVFSResponsive(globalmountPath, volumeID string) bool {
+	refreshing, refreshEnded := dirCacheRefreshFn(ns.s3SyncMgr, volumeID)
+	if prev, inFlight := ns.vfsProbesInFlight.Load(globalmountPath); inFlight {
+		if stuck := probeStuckFor(prev.(time.Time), refreshing, refreshEnded, time.Now()); stuck > vfsProbeStuckAfter {
 			klog.Warningf("S3 mount %s: read probe has been blocked for %s (wedged FUSE); treating as unresponsive",
-				globalmountPath, since.Round(time.Second))
+				globalmountPath, stuck.Round(time.Second))
 			return false
 		}
+		return true
+	}
+	// The refresh is listing these directories already; a probe would only
+	// list them again. A zombie fails the refresh fast, closing this window.
+	if refreshing {
+		return true
+	}
+	if _, raced := ns.vfsProbesInFlight.LoadOrStore(globalmountPath, time.Now()); raced {
 		return true
 	}
 
 	done := make(chan error, 1)
 	go func() {
 		defer ns.vfsProbesInFlight.Delete(globalmountPath)
-		done <- probeMountReads(globalmountPath)
+		done <- probeMountReadsFn(globalmountPath)
 	}()
 
 	select {
